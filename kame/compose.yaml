@@ -1,0 +1,30 @@
+name: kame
+services:
+  kame:
+    image: kame:local
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${KAME_PORT:-8080}:8080"
+    environment:
+      KAME_DATA_DIR: /data
+      KAME_WEB_DIR: /app/web
+      KAME_LIBRARY_ROOTS: /library/main
+      KAME_SECURE_COOKIE: ${KAME_SECURE_COOKIE:-false}
+    volumes:
+      - kame-data:/data
+      - type: bind
+        source: ${KAME_BOOKS_PATH:?Set KAME_BOOKS_PATH in .env}
+        target: /library/main
+        read_only: true
+        bind:
+          create_host_path: false
+      # 추가 저장소 예시: 연결 후 웹 설정에서 /library/extra 등록
+      # - type: bind
+      #   source: /volume1/other-books
+      #   target: /library/extra
+      #   read_only: true
+      #   bind:
+      #     create_host_path: false
+volumes:
+  kame-data:

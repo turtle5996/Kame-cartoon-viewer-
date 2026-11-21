@@ -1,0 +1,57 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+key.properties
+local.properties
+
+# Databases, Runtime Data & Exports
+/data/
+/kame/data/
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.tar.gz
+*.zip
+*.apk
+*.aab
+*.ipa
+
+# Rust / Cargo
+kame/target/
+**/target/
+**/*.rs.bk
+
+# Flutter / Dart / Android / iOS / macOS
+.dart_tool/
+.packages
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+build/
+**/build/
+kame_app/android/.gradle/
+kame_app/android/gradlew.bat.bak
+kame_app/android/local.properties
+kame_app/android/key.properties
+kame_app/ios/Pods/
+kame_app/ios/.symlinks/
+kame_app/ios/Flutter/Generated.xcconfig
+kame_app/ios/Flutter/flutter_export_environment.sh
+kame_app/ios/Flutter/ephemeral/
+kame_app/macos/Flutter/ephemeral/
+kame_app/linux/flutter/ephemeral/
+kame_app/windows/flutter/ephemeral/
+*.log
