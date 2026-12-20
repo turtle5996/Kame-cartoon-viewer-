@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -13,6 +14,7 @@ import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:kame_app/core/app_controller.dart';
 import 'package:kame_app/core/epub_parser.dart';
+import 'package:kame_app/data/platform/foldable_posture.dart';
 import 'package:kame_app/data/platform/local_folder_access.dart';
 import 'package:kame_app/data/platform/local_smb_access.dart';
 import 'package:kame_app/data/platform/orientation_lock.dart';
@@ -171,7 +173,7 @@ void main(){
       expect(readerOrientations(mode,size:const Size(800,400)),isNot(contains(DeviceOrientation.portraitDown)));
     }
   });
-  testWidgets('auto-rotate toggle switch updates orientationLock and invokes native Android channel',(tester)async{
+  testWidgets('orientation selector supports auto, portrait, landscape, locked and syncs on foldable posture change',(tester)async{
     final calls=<Map<String,dynamic>>[];
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
       orientationChannel,
@@ -183,9 +185,13 @@ void main(){
     addTearDown((){
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(orientationChannel,null);
     });
+    await applyAppOrientation('portrait',useNativeChannel:true);
+    await applyAppOrientation('landscape',useNativeChannel:true);
     await applyAppOrientation('locked',useNativeChannel:true);
     await applyAppOrientation('auto',useNativeChannel:true);
     expect(calls,[
+      {'method':'setOrientationMode','args':{'mode':'portrait'}},
+      {'method':'setOrientationMode','args':{'mode':'landscape'}},
       {'method':'setOrientationMode','args':{'mode':'locked'}},
       {'method':'setOrientationMode','args':{'mode':'auto'}},
     ]);
@@ -200,26 +206,76 @@ void main(){
       }
       return http.Response('{}',200);
     }));
-    final controller=AppController(local)..repository=repo;
+    final controller=AppController(local,postureDebounce:Duration.zero)..repository=repo;
+    addTearDown(controller.dispose);
     await tester.pumpWidget(MaterialApp(home:Scaffold(body:SingleChildScrollView(child:StatefulBuilder(builder:(ctx,setState)=>ReadingSettings(controller:controller,onChanged:()=>setState((){})),)))));
+    expect(find.text('화면 회전'),findsOneWidget);
     expect(find.text('자동 회전'),findsOneWidget);
-    expect(find.text('세로 고정'),findsNothing);
-    expect(find.text('가로 고정'),findsNothing);
-    final switchFinder=find.byKey(const ValueKey('auto-rotate-switch'));
-    expect(tester.widget<Switch>(switchFinder).value,isTrue);
-    await tester.tap(switchFinder);
+    expect(find.text('세로 고정'),findsOneWidget);
+    expect(find.text('가로 고정'),findsOneWidget);
+    expect(find.text('현재 방향 고정'),findsOneWidget);
+
+    await tester.tap(find.text('세로 고정'));
+    await tester.pumpAndSettle();
+    expect(controller.settings.orientationLock,'portrait');
+    expect(controller.settings.autoRotate,isFalse);
+
+    await tester.tap(find.text('가로 고정'));
+    await tester.pumpAndSettle();
+    expect(controller.settings.orientationLock,'landscape');
+    expect(controller.settings.autoRotate,isFalse);
+
+    await tester.tap(find.text('현재 방향 고정'));
     await tester.pumpAndSettle();
     expect(controller.settings.orientationLock,'locked');
-    expect(controller.settings.autoRotate,isFalse);
-    expect(tester.widget<Switch>(switchFinder).value,isFalse);
-    await tester.tap(switchFinder);
+
+    await tester.tap(find.text('자동 회전'));
     await tester.pumpAndSettle();
     expect(controller.settings.orientationLock,'auto');
     expect(controller.settings.autoRotate,isTrue);
-    expect(tester.widget<Switch>(switchFinder).value,isTrue);
-    expect(saved,['locked','auto']);
+
+    expect(saved,['portrait','landscape','locked','auto']);
     expect(calls,[
+      {'method':'setOrientationMode','args':{'mode':'portrait'}},
+      {'method':'setOrientationMode','args':{'mode':'landscape'}},
       {'method':'setOrientationMode','args':{'mode':'locked'}},
+      {'method':'setOrientationMode','args':{'mode':'auto'}},
+    ]);
+
+    // Verify foldable posture change invokes orientation sync for folded(portrait) <-> unfolded(landscape)
+    // and also re-syncs when both profiles are auto.
+    calls.clear();
+    controller.settingsForPosture(FoldPosture.folded).orientationLock='portrait';
+    controller.settingsForPosture(FoldPosture.unfolded).orientationLock='landscape';
+    controller.handlePostureState(
+      FoldablePostureState.classify(windowWidthDp:740,windowHeightDp:840,hasFoldingFeature:true,foldingState:'flat'),
+      immediate:true,
+    );
+    controller.handlePostureState(
+      FoldablePostureState.classify(windowWidthDp:360,windowHeightDp:820),
+      immediate:true,
+    );
+    expect(controller.settings.orientationLock,'portrait');
+    await tester.pump();
+    expect(calls,[
+      {'method':'setOrientationMode','args':{'mode':'landscape'}},
+      {'method':'setOrientationMode','args':{'mode':'portrait'}},
+    ]);
+
+    calls.clear();
+    controller.settingsForPosture(FoldPosture.folded).orientationLock='auto';
+    controller.settingsForPosture(FoldPosture.unfolded).orientationLock='auto';
+    controller.handlePostureState(
+      FoldablePostureState.classify(windowWidthDp:740,windowHeightDp:840,hasFoldingFeature:true,foldingState:'flat'),
+      immediate:true,
+    );
+    controller.handlePostureState(
+      FoldablePostureState.classify(windowWidthDp:360,windowHeightDp:820),
+      immediate:true,
+    );
+    await tester.pump();
+    expect(calls,[
+      {'method':'setOrientationMode','args':{'mode':'auto'}},
       {'method':'setOrientationMode','args':{'mode':'auto'}},
     ]);
   });
@@ -765,10 +821,18 @@ void main(){
     await tester.pumpAndSettle();
     final btn=find.text('오픈소스 라이선스 보기');
     await tester.scrollUntilVisible(btn,250,scrollable:find.byType(Scrollable).first);
+    await tester.ensureVisible(btn);
+    await tester.pumpAndSettle();
     expect(find.text('앱 정보 · 오픈소스 라이선스'),findsOneWidget);
     await tester.tap(btn);
     await tester.pumpAndSettle();
     expect(find.text('Kame'),findsWidgets);
+    expect(find.text('androidx.window:window'),findsWidgets);
+    await tester.scrollUntilVisible(
+      find.text('com.hierynomus:smbj'),
+      200,
+      scrollable: find.byType(Scrollable).last,
+    );
     expect(find.text('com.hierynomus:smbj'),findsWidgets);
     expect(tester.takeException(),isNull);
     await tester.pumpWidget(const SizedBox());
@@ -1080,6 +1144,663 @@ void main(){
       expect(isSupportedImportFileName(name), isFalse, reason: name);
     }
   });
+  test('foldable hybrid classification prioritizes WindowSizeClass over physical FoldingFeature in split-screen', () {
+    final unfoldedFlat = FoldablePostureState.classify(
+      windowWidthDp: 720,
+      windowHeightDp: 840,
+      hasFoldingFeature: true,
+      foldingState: 'flat',
+      foldingOrientation: 'vertical',
+    );
+    expect(unfoldedFlat.effectivePosture, FoldPosture.unfolded);
+    expect(unfoldedFlat.windowSizeClass, WindowWidthClass.medium);
+    expect(unfoldedFlat.narrowMultiWindowOverride, isFalse);
+
+    final tabletop = FoldablePostureState.classify(
+      windowWidthDp: 740,
+      windowHeightDp: 820,
+      hasFoldingFeature: true,
+      foldingState: 'half_opened',
+      foldingOrientation: 'horizontal',
+    );
+    expect(tabletop.effectivePosture, FoldPosture.unfolded);
+    expect(tabletop.statusLabel(), contains('반접힘'));
+
+    // Split-screen on physically unfolded foldable: narrow width (< 600dp) MUST win.
+    final splitScreen = FoldablePostureState.classify(
+      windowWidthDp: 380,
+      windowHeightDp: 840,
+      hasFoldingFeature: true,
+      foldingState: 'flat',
+      isInMultiWindow: true,
+    );
+    expect(splitScreen.effectivePosture, FoldPosture.folded);
+    expect(splitScreen.windowSizeClass, WindowWidthClass.compact);
+    expect(splitScreen.narrowMultiWindowOverride, isTrue);
+    expect(splitScreen.statusLabel(), contains('분할 화면 보호'));
+
+    // Cover screen (folded).
+    final cover = FoldablePostureState.classify(
+      windowWidthDp: 360,
+      windowHeightDp: 820,
+      hasFoldingFeature: false,
+    );
+    expect(cover.effectivePosture, FoldPosture.folded);
+    expect(cover.narrowMultiWindowOverride, isFalse);
+
+    // Standard bar phone in landscape (~800x360dp) must stay folded.
+    final barLandscape = FoldablePostureState.classify(
+      windowWidthDp: 800,
+      windowHeightDp: 360,
+      hasFoldingFeature: false,
+    );
+    expect(barLandscape.effectivePosture, FoldPosture.folded);
+
+    // Wide inner screen / tablet (>=600w & >=500h) without explicit hinge feature.
+    final tablet = FoldablePostureState.classify(
+      windowWidthDp: 840,
+      windowHeightDp: 700,
+      hasFoldingFeature: false,
+    );
+    expect(tablet.effectivePosture, FoldPosture.unfolded);
+    expect(tablet.windowSizeClass, WindowWidthClass.expanded);
+  });
+
+  test('foldable profiles stay cached in memory with zero disk I/O during transitions and persist across restart', () async {
+    final countingLocal = _CountingLocalRepository(local.db);
+    final fakeFoldable = _FakeFoldablePosture(
+      FoldablePostureState.classify(windowWidthDp: 360, windowHeightDp: 820),
+    );
+    addTearDown(fakeFoldable.dispose);
+
+    final controller = AppController(
+      countingLocal,
+      foldable: fakeFoldable,
+      postureDebounce: Duration.zero,
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+    await controller.useLocal();
+
+    // Save folded profile.
+    controller.settings
+      ..spread = 'single'
+      ..transition = 'scroll'
+      ..font = 17;
+    await controller.saveSettings();
+
+    // Switch to unfolded and save a separate unfolded profile.
+    final unfoldedState = FoldablePostureState.classify(
+      windowWidthDp: 740,
+      windowHeightDp: 840,
+      hasFoldingFeature: true,
+      foldingState: 'flat',
+    );
+    fakeFoldable.emit(unfoldedState);
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.activePosture, FoldPosture.unfolded);
+    controller.settings
+      ..spread = 'double'
+      ..transition = 'curl'
+      ..font = 22;
+    await controller.saveSettings();
+
+    // Reset DB counters and perform repeated posture switches: must be 0 disk I/O.
+    countingLocal.resetCounts();
+    final foldedState = FoldablePostureState.classify(
+      windowWidthDp: 360,
+      windowHeightDp: 820,
+    );
+    final splitState = FoldablePostureState.classify(
+      windowWidthDp: 380,
+      windowHeightDp: 840,
+      hasFoldingFeature: true,
+      foldingState: 'flat',
+      isInMultiWindow: true,
+    );
+    for (var i = 0; i < 4; i++) {
+      fakeFoldable.emit(foldedState);
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.settings.spread, 'single');
+      expect(controller.settings.transition, 'scroll');
+      expect(controller.settings.font, 17);
+
+      fakeFoldable.emit(unfoldedState);
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.settings.spread, 'double');
+      expect(controller.settings.transition, 'curl');
+      expect(controller.settings.font, 22);
+
+      fakeFoldable.emit(splitState);
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.activePosture, FoldPosture.folded);
+      expect(controller.settings.spread, 'single');
+    }
+    expect(countingLocal.getCount, 0);
+    expect(countingLocal.setCount, 0);
+
+    // Cold restart with a fresh AppController against the same DB restores both profiles.
+    final fakeFoldable2 = _FakeFoldablePosture(unfoldedState);
+    addTearDown(fakeFoldable2.dispose);
+    final restarted = AppController(
+      countingLocal,
+      foldable: fakeFoldable2,
+      postureDebounce: Duration.zero,
+    );
+    addTearDown(restarted.dispose);
+    await restarted.initialize();
+    expect(restarted.activePosture, FoldPosture.unfolded);
+    expect(restarted.settings.spread, 'double');
+    expect(restarted.settings.transition, 'curl');
+    expect(restarted.settings.font, 22);
+    expect(restarted.settingsForPosture(FoldPosture.folded).spread, 'single');
+    expect(restarted.settingsForPosture(FoldPosture.folded).transition, 'scroll');
+    expect(restarted.settingsForPosture(FoldPosture.folded).font, 17);
+  });
+
+  test('rapid fold/unfold bursts are debounced to prevent UI flicker', () async {
+    final fakeFoldable = _FakeFoldablePosture(
+      FoldablePostureState.classify(windowWidthDp: 360, windowHeightDp: 820),
+    );
+    addTearDown(fakeFoldable.dispose);
+
+    final controller = AppController(
+      local,
+      foldable: fakeFoldable,
+      postureDebounce: const Duration(milliseconds: 60),
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+
+    var notifications = 0;
+    controller.addListener(() => notifications++);
+
+    final folded = FoldablePostureState.classify(
+      windowWidthDp: 360,
+      windowHeightDp: 820,
+    );
+    final unfolded = FoldablePostureState.classify(
+      windowWidthDp: 740,
+      windowHeightDp: 840,
+      hasFoldingFeature: true,
+      foldingState: 'flat',
+    );
+
+    // Rapid oscillation ending on unfolded -> only 1 settled notification.
+    fakeFoldable.emit(unfolded);
+    await Future<void>.delayed(const Duration(milliseconds: 15));
+    fakeFoldable.emit(folded);
+    await Future<void>.delayed(const Duration(milliseconds: 15));
+    fakeFoldable.emit(unfolded);
+    expect(notifications, 0);
+    await Future<void>.delayed(const Duration(milliseconds: 90));
+    expect(notifications, 1);
+    expect(controller.activePosture, FoldPosture.unfolded);
+
+    // Rapid flicker away and back to unfolded -> 0 notifications.
+    notifications = 0;
+    fakeFoldable.emit(folded);
+    await Future<void>.delayed(const Duration(milliseconds: 15));
+    fakeFoldable.emit(unfolded);
+    await Future<void>.delayed(const Duration(milliseconds: 90));
+    expect(notifications, 0);
+    expect(controller.activePosture, FoldPosture.unfolded);
+  });
+
+  testWidgets('SettingsScreen edits folded and unfolded tabs independently, copies profile, and toggles switch', (tester) async {
+    final fakeFoldable = _FakeFoldablePosture(
+      FoldablePostureState.classify(windowWidthDp: 360, windowHeightDp: 820),
+    );
+    addTearDown(fakeFoldable.dispose);
+
+    final app = AppController(
+      local,
+      foldable: fakeFoldable,
+      postureDebounce: Duration.zero,
+    )..mode = LibraryMode.local;
+    addTearDown(app.dispose);
+    app.handlePostureState(
+      FoldablePostureState.classify(windowWidthDp: 360, windowHeightDp: 820),
+      immediate: true,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: kameTheme(false),
+        home: Scaffold(body: SettingsScreen(controller: app)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('폴더블 화면별 설정'), findsOneWidget);
+    expect(find.text('현재: 접힘 · 360dp'), findsOneWidget);
+    expect(
+      tester.widget<Switch>(find.byKey(const ValueKey('foldable-profiles-switch'))).value,
+      isTrue,
+    );
+
+    // Switch editor tab to unfolded without changing physical posture.
+    await tester.tap(find.byKey(const ValueKey('foldable-tab-unfolded')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('두쪽 보기'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('두쪽 보기'));
+    await tester.pumpAndSettle();
+    expect(app.settingsForPosture(FoldPosture.unfolded).spread, 'double');
+    expect(app.settingsForPosture(FoldPosture.folded).spread, 'auto');
+
+    // Copy unfolded profile to folded profile.
+    await tester.ensureVisible(find.byKey(const ValueKey('foldable-copy-button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('foldable-copy-button')));
+    await tester.pumpAndSettle();
+    expect(app.settingsForPosture(FoldPosture.folded).spread, 'double');
+
+    // Turn off split profiles -> tabs hide.
+    await tester.ensureVisible(find.byKey(const ValueKey('foldable-profiles-switch')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('foldable-profiles-switch')));
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pumpAndSettle();
+    expect(app.foldableProfilesEnabled, isFalse);
+    expect(find.byKey(const ValueKey('foldable-tab-unfolded')), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('ReaderScreen live-switches between folded single-page, unfolded double-page, and narrow split-screen', (tester) async {
+    Future<List<int>> makePortraitPng() async {
+      final recorder = ui.PictureRecorder();
+      Canvas(recorder).drawRect(
+        const Rect.fromLTWH(0, 0, 120, 220),
+        Paint()..color = const Color(0xFF3A78E8),
+      );
+      final picture = recorder.endRecording();
+      final image = await picture.toImage(120, 220);
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      image.dispose();
+      picture.dispose();
+      return data!.buffer.asUint8List();
+    }
+
+    final pngBytes = await tester.runAsync(makePortraitPng);
+    final repo = ServerLibraryRepository(
+      'https://reader.test',
+      client: MockClient((r) async {
+        if (r.url.path == '/api/books/fold_comic' && r.method == 'GET') {
+          return http.Response(
+            jsonEncode({
+              'kind': 'folder',
+              'folder': ['만화', '폴더블'],
+              'pages': List.generate(
+                4,
+                (i) => {'name': '${i + 1}.png', 'kind': 'image'},
+              ),
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        if (r.url.path.contains('/pages/')) {
+          return http.Response.bytes(pngBytes!, 200);
+        }
+        return http.Response('{}', 200);
+      }),
+    );
+
+    final fakeFoldable = _FakeFoldablePosture(
+      FoldablePostureState.classify(windowWidthDp: 360, windowHeightDp: 820),
+    );
+    addTearDown(fakeFoldable.dispose);
+
+    final app = AppController(
+      local,
+      foldable: fakeFoldable,
+      postureDebounce: Duration.zero,
+    )..repository = repo;
+    addTearDown(app.dispose);
+    app.settingsForPosture(FoldPosture.folded)
+      ..spread = 'single'
+      ..alwaysShowChrome = true;
+    app.settingsForPosture(FoldPosture.unfolded)
+      ..spread = 'double'
+      ..alwaysShowChrome = true;
+    app.handlePostureState(
+      FoldablePostureState.classify(windowWidthDp: 360, windowHeightDp: 820),
+      immediate: true,
+    );
+
+    const book = Book(
+      id: 'fold_comic',
+      title: '1화',
+      kind: 'folder',
+      folder: ['만화', '폴더블'],
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: kameTheme(false),
+        home: ReaderScreen(controller: app, book: book),
+      ),
+    );
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pumpAndSettle();
+
+    // Folded -> single-page spread.
+    expect(find.text('1 / 4쪽'), findsOneWidget);
+
+    // Unfold -> live switch to double-page spread.
+    app.handlePostureState(
+      FoldablePostureState.classify(
+        windowWidthDp: 740,
+        windowHeightDp: 840,
+        hasFoldingFeature: true,
+        foldingState: 'flat',
+      ),
+      immediate: true,
+    );
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('1–2 / 4쪽'), findsOneWidget);
+
+    // Open reader settings sheet while unfolded, then enter narrow split-screen -> sheet & reader stay safe.
+    await tester.tap(find.text('읽기 설정'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('펼침'), findsWidgets);
+
+    app.handlePostureState(
+      FoldablePostureState.classify(
+        windowWidthDp: 380,
+        windowHeightDp: 840,
+        hasFoldingFeature: true,
+        foldingState: 'flat',
+        isInMultiWindow: true,
+      ),
+      immediate: true,
+    );
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pumpAndSettle();
+    expect(find.textContaining('분할 화면 보호'), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.close_rounded));
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('1 / 4쪽'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  for (final dir in ['rtl', 'ltr']) {
+    testWidgets('spread curl keeps single-leaf spine flip when adjacent spreads differ in dimensions and asymmetric widths ($dir)', (tester) async {
+      Future<List<int>> png(int width, int height, Color color) async {
+        final recorder = ui.PictureRecorder();
+        Canvas(recorder).drawColor(color, ui.BlendMode.src);
+        final picture = recorder.endRecording();
+        final image = await picture.toImage(width, height);
+        final data = await image.toByteData(format: ui.ImageByteFormat.png);
+        image.dispose();
+        picture.dispose();
+        return data!.buffer.asUint8List();
+      }
+
+      // Adjacent spreads deliberately differ in both aspect ratio (>2px rendered size diff)
+      // and left/right page widths within the same spread (like real manga scans).
+      final pages = [
+        await tester.runAsync(() => png(100, 200, Colors.red)),
+        await tester.runAsync(() => png(124, 200, Colors.orange)),
+        await tester.runAsync(() => png(148, 200, Colors.green)),
+        await tester.runAsync(() => png(156, 200, Colors.blue)),
+      ];
+      final repo = ServerLibraryRepository(
+        'https://reader.test',
+        client: MockClient((r) async {
+          if (r.url.path == '/api/books/diff_spread') {
+            return http.Response(
+              jsonEncode({
+                'kind': 'folder',
+                'pages': List.generate(4, (i) => {'name': '$i.png', 'kind': 'image'}),
+              }),
+              200,
+            );
+          }
+          if (r.method == 'PUT') return http.Response('{}', 200);
+          final idx = int.parse(r.url.path.split('/').last);
+          return http.Response.bytes(pages[idx]!, 200);
+        }),
+      );
+      final app = AppController(local)
+        ..repository = repo
+        ..settings = ReaderSettings(spread: 'double', transition: 'curl', direction: dir);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: kameTheme(false),
+          home: ReaderScreen(
+            controller: app,
+            book: const Book(id: 'diff_spread', title: 'Diff', kind: 'folder'),
+          ),
+        ),
+      );
+      Future<void> ready() async {
+        for (var i = 0; i < 8; i++) {
+          await tester.pump();
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        }
+        await tester.pumpAndSettle();
+      }
+
+      await ready();
+
+      // Interactive drag forward (L->R for RTL, R->L for LTR) must flip ONLY one page at the center spine.
+      final gesture = await tester.startGesture(const Offset(400, 300));
+      await gesture.moveBy(Offset(dir == 'rtl' ? 30 : -30, 0));
+      await tester.pump();
+      await gesture.moveBy(Offset(dir == 'rtl' ? 90 : -90, 0));
+      for (var i = 0; i < 6; i++) {
+        await tester.pump();
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      }
+      await tester.pump();
+      final leafFinder = find.byKey(const ValueKey('spread-curl-leaf'));
+      expect(leafFinder, findsOneWidget);
+      expect(find.byKey(const ValueKey('single-curl-leaf')), findsNothing);
+      final leafTransform = tester.widget<Transform>(leafFinder);
+      // RTL lifts left page around its right (spine) edge; LTR lifts right page around its left (spine) edge.
+      expect(
+        leafTransform.alignment,
+        dir == 'rtl' ? Alignment.centerRight : Alignment.centerLeft,
+      );
+      final leafSize = tester.getSize(leafFinder);
+      // Leaf width must be strictly a single page (less than 60% of 800px viewport), never the full spread.
+      expect(leafSize.width, lessThan(480));
+      expect(find.byType(Opacity), findsNothing);
+
+      // Drag past halfway into Phase 2: still single-leaf spread curl, now hinged on the opposite side of the spine.
+      await gesture.moveBy(Offset(dir == 'rtl' ? 180 : -180, 0));
+      await tester.pump();
+      expect(leafFinder, findsOneWidget);
+      expect(find.byKey(const ValueKey('single-curl-leaf')), findsNothing);
+      final phase2Transform = tester.widget<Transform>(leafFinder);
+      expect(
+        phase2Transform.alignment,
+        dir == 'rtl' ? Alignment.centerLeft : Alignment.centerRight,
+      );
+
+      await gesture.up();
+      await ready();
+      await tester.tapAt(const Offset(400, 300));
+      await tester.pump();
+      expect(find.text('3–4 / 4쪽'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('spread curl uses single-leaf spine flip for 2-column TXT and 2-page to wide transitions', (tester) async {
+    Future<List<int>> png(int width, int height) async {
+      final recorder = ui.PictureRecorder();
+      Canvas(recorder).drawColor(Colors.teal, ui.BlendMode.src);
+      final picture = recorder.endRecording();
+      final image = await picture.toImage(width, height);
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      image.dispose();
+      picture.dispose();
+      return data!.buffer.asUint8List();
+    }
+
+    // 1) 2-column TXT spread
+    final txtRepo = ServerLibraryRepository(
+      'https://reader.test',
+      client: MockClient((r) async {
+        if (r.url.path == '/api/books/txt_spread') {
+          return http.Response(
+            jsonEncode({'kind': 'txt', 'pages': [{'name': 'novel.txt', 'kind': 'text'}]}),
+            200,
+          );
+        }
+        if (r.method == 'PUT') return http.Response('{}', 200);
+        return http.Response.bytes(utf8.encode(List.filled(600, '한글 소설 두쪽 보기 테스트 문장입니다.\n').join()), 200);
+      }),
+    );
+    final txtApp = AppController(local)
+      ..repository = txtRepo
+      ..settings = ReaderSettings(spread: 'double', transition: 'curl', direction: 'ltr');
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: kameTheme(false),
+        home: ReaderScreen(
+          controller: txtApp,
+          book: const Book(id: 'txt_spread', title: 'Novel', kind: 'txt'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(650, 300));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(find.byKey(const ValueKey('spread-curl-leaf')), findsOneWidget);
+    expect(find.byKey(const ValueKey('single-curl-leaf')), findsNothing);
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox());
+
+    // 2) 2 portrait pages -> 1 wide double-page splash -> back
+    final portrait = await tester.runAsync(() => png(100, 200));
+    final wideImg = await tester.runAsync(() => png(400, 120));
+    final imgRepo = ServerLibraryRepository(
+      'https://reader.test',
+      client: MockClient((r) async {
+        if (r.url.path == '/api/books/wide_mix') {
+          return http.Response(
+            jsonEncode({
+              'kind': 'folder',
+              'pages': List.generate(3, (i) => {'name': '$i.png', 'kind': 'image'}),
+            }),
+            200,
+          );
+        }
+        if (r.method == 'PUT') return http.Response('{}', 200);
+        return http.Response.bytes(r.url.path.endsWith('/2') ? wideImg! : portrait!, 200);
+      }),
+    );
+    final imgApp = AppController(local)
+      ..repository = imgRepo
+      ..settings = ReaderSettings(spread: 'double', transition: 'curl', direction: 'ltr');
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: kameTheme(false),
+        home: ReaderScreen(
+          controller: imgApp,
+          book: const Book(id: 'wide_mix', title: 'Mix', kind: 'folder'),
+        ),
+      ),
+    );
+    Future<void> ready() async {
+      for (var i = 0; i < 8; i++) {
+        await tester.pump();
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      }
+      await tester.pumpAndSettle();
+    }
+
+    await ready();
+    await tester.tapAt(const Offset(650, 300));
+    for (var i = 0; i < 4; i++) {
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+    }
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('spread-curl-leaf')), findsOneWidget);
+    expect(find.byKey(const ValueKey('single-curl-leaf')), findsNothing);
+    await ready();
+
+    // Wide splash back to 2 portrait pages also flips at the center spine.
+    await tester.tapAt(const Offset(150, 300));
+    for (var i = 0; i < 4; i++) {
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+    }
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('spread-curl-leaf')), findsOneWidget);
+    expect(find.byKey(const ValueKey('single-curl-leaf')), findsNothing);
+    await ready();
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+}
+
+class _FakeFoldablePosture implements FoldablePostureAccess {
+  FoldablePostureState _current;
+  final StreamController<FoldablePostureState> _controller =
+      StreamController<FoldablePostureState>.broadcast();
+
+  _FakeFoldablePosture(this._current);
+
+  void emit(FoldablePostureState next) {
+    _current = next;
+    if (!_controller.isClosed) {
+      _controller.add(next);
+    }
+  }
+
+  Future<void> dispose() => _controller.close();
+
+  @override
+  Future<FoldablePostureState?> currentState() async => _current;
+
+  @override
+  Stream<FoldablePostureState> get changes => _controller.stream;
+}
+
+class _CountingLocalRepository extends LocalLibraryRepository {
+  int getCount = 0;
+  int setCount = 0;
+
+  _CountingLocalRepository(super.db);
+
+  void resetCounts() {
+    getCount = 0;
+    setCount = 0;
+  }
+
+  @override
+  Future<dynamic> getValue(String key) {
+    getCount++;
+    return super.getValue(key);
+  }
+
+  @override
+  Future<void> setValue(String key, dynamic value) {
+    setCount++;
+    return super.setValue(key, value);
+  }
 }
 
 class _TestPaths extends PathProviderPlatform {

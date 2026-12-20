@@ -29,3 +29,6 @@ Key direct dependencies:
 - `com.rapid7.client:dcerpc` 0.12.13 (MIT License)
 - `org.slf4j:slf4j-nop` 2.0.17 (MIT License)
 - `org.bouncycastle:bcprov-*` (MIT-style Bouncy Castle License, transitive via `smbj`)
+- `androidx.window:window` 1.3.0 (Apache License 2.0)
+- `androidx.lifecycle:lifecycle-runtime-ktx` 2.8.7 (Apache License 2.0)
+- `org.jetbrains.kotlinx:kotlinx-coroutines-android` 1.9.0 (Apache License 2.0)

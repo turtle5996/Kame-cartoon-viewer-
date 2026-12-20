@@ -429,8 +429,25 @@ console.log('PASS: coverSingle folder setting, backward canonical spreads, and s
 
 assert.ok(!source.includes('canvas.style.visibility = "hidden"'));
 assert.ok(source.includes('if (!transition) c.innerHTML'));
-assert.ok(!fs.readFileSync(require('node:path').join(__dirname,'../web/style.css'),'utf8')
-  .match(/\.page-transition-layer \{[^}]*background: var/));
+const styleCss = fs.readFileSync(require('node:path').join(__dirname,'../web/style.css'),'utf8');
+assert.ok(!styleCss.match(/\.page-transition-layer \{[^}]*background: var/));
+assert.ok(styleCss.includes('.page-transition-leaf > .page-transition-layer'));
+// Two rendered .imagepage children must stay in center-spine spread curl even if isDouble() flipped during resize.
+fx.isDouble = () => false;
+fx.settings = { transition: 'curl', direction: 'rtl' };
+{
+  const t = fx.beginPageTransition(1, true);
+  assert.equal(t.spread, true, 'two rendered imagepages always use center-spine spread curl');
+  fx.finishPageTransition(t);
+  const leaf = t.layers[2], stable = t.layers[3];
+  assert.equal(leaf.style.left, '120px');
+  assert.equal(leaf.style.width, '240px');
+  assert.equal(leaf.style.transformOrigin, 'right center');
+  assert.equal(stable.style.clipPath, 'inset(0 0 0 240px)');
+  t.committed = true;
+  fx.cancelPageTransition();
+}
+fx.isDouble = () => true;
 console.log('PASS: tight asymmetric content bounds, exact leaf geometry, visible underlay order, adjacent decode cache');
 
 // Render real image/PDF branches with dimension-aware media and a minimal DOM.

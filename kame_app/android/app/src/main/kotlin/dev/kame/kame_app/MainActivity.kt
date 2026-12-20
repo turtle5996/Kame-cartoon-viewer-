@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.graphics.Point
 import android.hardware.SensorManager
 import android.net.Uri
 import android.os.Build
@@ -14,12 +15,14 @@ import android.view.OrientationEventListener
 import android.view.Surface
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.security.MessageDigest
 
 class MainActivity : FlutterActivity() {
     private var pending: MethodChannel.Result? = null
+    private var foldableMonitor: FoldablePostureMonitor? = null
     private var orientationMode: String = "auto"
     private var lockedOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
     private var hasLockedOrientation: Boolean = false
@@ -28,9 +31,23 @@ class MainActivity : FlutterActivity() {
     private val orientationHandler = Handler(Looper.getMainLooper())
     private var pendingSensorOrientation: Int? = null
     private var pendingOrientationRunnable: Runnable? = null
+    private var lastSensorDegrees: Int = OrientationEventListener.ORIENTATION_UNKNOWN
+    private var lastWideDisplay: Boolean? = null
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
+        foldableMonitor?.detach()
+        val monitor = FoldablePostureMonitor(this, this)
+        foldableMonitor = monitor
+        MethodChannel(engine.dartExecutor.binaryMessenger, "dev.kame/foldable").setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getPostureState" -> result.success(monitor.currentSnapshotMap())
+                else -> result.notImplemented()
+            }
+        }
+        EventChannel(engine.dartExecutor.binaryMessenger, "dev.kame/foldable_events")
+            .setStreamHandler(monitor)
+        monitor.start()
         MethodChannel(engine.dartExecutor.binaryMessenger, "dev.kame/orientation").setMethodCallHandler { call, result ->
             when (call.method) {
                 "setOrientationMode" -> {
@@ -159,12 +176,25 @@ class MainActivity : FlutterActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        foldableMonitor?.onConfigurationChanged()
+        val nowWide = newConfig.smallestScreenWidthDp >= 550
+        val foldedFromWide = lastWideDisplay == true && !nowWide
+        lastWideDisplay = nowWide
         if (orientationMode != "auto") {
             enforceLockedOrientation()
+        } else if (foldedFromWide) {
+            resyncAutoOrientationForDisplay(preferPortraitOnFold = true)
         }
     }
 
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        foldableMonitor?.onConfigurationChanged()
+    }
+
     override fun onDestroy() {
+        foldableMonitor?.detach()
+        foldableMonitor = null
         cancelPendingSensorOrientation()
         orientationListener?.disable()
         super.onDestroy()
@@ -179,13 +209,31 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun currentPhysicalDisplaySize(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.maximumWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            val point = Point()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealSize(point)
+            point.x to point.y
+        }
+    }
+
     private fun isLandscapeNatural(): Boolean {
         val rotation = currentDisplayRotation()
-        val configOrientation = resources.configuration.orientation
-        return ((rotation == Surface.ROTATION_0 || rotation == Surface.ROTATION_180) &&
-            configOrientation == Configuration.ORIENTATION_LANDSCAPE) ||
-            ((rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) &&
-                configOrientation == Configuration.ORIENTATION_PORTRAIT)
+        val (w, h) = currentPhysicalDisplaySize()
+        if (w <= 0 || h <= 0 || w == h) {
+            val configOrientation = resources.configuration.orientation
+            return ((rotation == Surface.ROTATION_0 || rotation == Surface.ROTATION_180) &&
+                configOrientation == Configuration.ORIENTATION_LANDSCAPE) ||
+                ((rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) &&
+                    configOrientation == Configuration.ORIENTATION_PORTRAIT)
+        }
+        val displayIsLandscape = w > h
+        return ((rotation == Surface.ROTATION_0 || rotation == Surface.ROTATION_180) && displayIsLandscape) ||
+            ((rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) && !displayIsLandscape)
     }
 
     private fun currentDisplayOrientation(): Int {
@@ -202,6 +250,38 @@ class MainActivity : FlutterActivity() {
                 Surface.ROTATION_270 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
                 else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             }
+        }
+    }
+
+    private fun sensorTargetFor(orientation: Int): Int? {
+        if (orientation == OrientationEventListener.ORIENTATION_UNKNOWN) return null
+        val adjusted = if (isLandscapeNatural()) (orientation + 270) % 360 else orientation
+        return when {
+            adjusted >= 330 || adjusted <= 30 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            adjusted in 240..300 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            adjusted in 60..120 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+            // 150..210 is 180-degree upside-down (blocked); other bands are hysteresis deadzones
+            else -> null
+        }
+    }
+
+    private fun resyncAutoOrientationForDisplay(preferPortraitOnFold: Boolean) {
+        if (orientationMode != "auto") return
+        cancelPendingSensorOrientation()
+        val sensorTarget = sensorTargetFor(lastSensorDegrees)
+        if (sensorTarget != null) {
+            setHardOrientation(sensorTarget)
+            return
+        }
+        if (preferPortraitOnFold && !isLandscapeNatural()) {
+            setHardOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+            return
+        }
+        if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_PORTRAIT &&
+            requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE &&
+            requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+        ) {
+            setHardOrientation(currentDisplayOrientation())
         }
     }
 
@@ -230,19 +310,9 @@ class MainActivity : FlutterActivity() {
         orientationListener?.let { return it }
         val listener = object : OrientationEventListener(this, SensorManager.SENSOR_DELAY_NORMAL) {
             override fun onOrientationChanged(orientation: Int) {
+                lastSensorDegrees = orientation
                 if (orientationMode != "auto" || !isActivityResumed) return
-                if (orientation == ORIENTATION_UNKNOWN) {
-                    cancelPendingSensorOrientation()
-                    return
-                }
-                val adjusted = if (isLandscapeNatural()) (orientation + 270) % 360 else orientation
-                val target = when {
-                    adjusted >= 330 || adjusted <= 30 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                    adjusted in 240..300 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                    adjusted in 60..120 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
-                    // 150..210 is 180-degree upside-down (blocked); other bands are hysteresis deadzones
-                    else -> null
-                }
+                val target = sensorTargetFor(orientation)
                 if (target == null) {
                     cancelPendingSensorOrientation()
                     return
@@ -277,17 +347,15 @@ class MainActivity : FlutterActivity() {
         val wasAuto = orientationMode == "auto"
         orientationMode = normalized
         cancelPendingSensorOrientation()
+        lastWideDisplay = resources.configuration.smallestScreenWidthDp >= 550
 
         if (normalized == "auto") {
             hasLockedOrientation = false
             val listener = ensureOrientationListener()
             if (listener.canDetectOrientation()) {
-                if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_PORTRAIT &&
-                    requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE &&
-                    requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
-                ) {
-                    setHardOrientation(currentDisplayOrientation())
-                }
+                resyncAutoOrientationForDisplay(
+                    preferPortraitOnFold = resources.configuration.smallestScreenWidthDp < 550,
+                )
                 if (isActivityResumed) {
                     listener.enable()
                 }
@@ -300,14 +368,7 @@ class MainActivity : FlutterActivity() {
         orientationListener?.disable()
         lockedOrientation = when (normalized) {
             "portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            "landscape" -> {
-                val cur = currentDisplayOrientation()
-                if (cur == ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE) {
-                    ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
-                } else {
-                    ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                }
-            }
+            "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             else -> {
                 if (wasAuto || !hasLockedOrientation) {
                     currentDisplayOrientation()

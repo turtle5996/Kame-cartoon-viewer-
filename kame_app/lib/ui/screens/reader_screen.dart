@@ -8,6 +8,7 @@ import '../../core/app_controller.dart';
 import '../../core/models.dart';
 import '../../core/navigation.dart';
 import '../../core/text_decoder.dart';
+import '../../data/platform/foldable_posture.dart';
 import '../../data/platform/orientation_lock.dart';
 import '../theme/kame_theme.dart';
 import 'home_shell.dart';
@@ -42,6 +43,10 @@ class _ReaderScreenState extends State<ReaderScreen> with SingleTickerProviderSt
   double _dpr=2.0;
   Size outgoingSize=Size.zero,incomingSize=Size.zero;
   int outgoingCount=1,incomingCount=1;
+  int outgoingVisualCount=1,incomingVisualCount=1,_frameVisualCount=1;
+  double outgoingLeftWidth=0,incomingLeftWidth=0,_frameLeftWidth=0;
+  double _outLeftW=0,_outRightW=0,_inLeftW=0,_inRightW=0;
+  bool outgoingWide=false,incomingWide=false,_frameIsWide=false;
   bool spread=false;double? dragSeek;double drag=0;int delta=1;bool dragging=false;bool dragLocked=false;bool deferredDrag=false;
   ScrollController? _scrollController;
   final GlobalKey _scrollViewportKey=GlobalKey();
@@ -54,21 +59,91 @@ class _ReaderScreenState extends State<ReaderScreen> with SingleTickerProviderSt
   final Map<int,String> _scrollTexts={};
   final Set<int> _scrollLoading={};
   final Map<int,GlobalKey> _scrollItemKeys={};
+  late ReaderSettings _lastAppliedSettings;
+  late FoldPosture _lastObservedPosture;
   bool get isScroll=>activeSettings.transition=='scroll';
   bool get isSingleText=>isText&&total==1;
   bool get alwaysShowChrome=>activeSettings.alwaysShowChrome;
   void _resetScrollController(){_scrollController?.dispose();_scrollController=ScrollController();}
-  @override void initState(){super.initState();chrome=alwaysShowChrome;_scrollController=ScrollController();if(activeSettings.transition!='scroll')lastPagedTransition=activeSettings.transition;animation=AnimationController(vsync:this,duration:const Duration(milliseconds:250));WidgetsBinding.instance.addObserver(this);applyOrientation();SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);load();}
+  void _onControllerChanged(){
+    if(!mounted)return;
+    final postureChanged=a.activePosture!=_lastObservedPosture;
+    _lastObservedPosture=a.activePosture;
+    final current=activeSettings;
+    if(_lastAppliedSettings.sameEffectiveValues(current)){
+      if(postureChanged)unawaited(applyOrientation());
+      return;
+    }
+    _applyLiveSettingsChange(forceOrientation:postureChanged);
+  }
+  void _applyLiveSettingsChange({bool forceOrientation=false}){
+    final prev=_lastAppliedSettings;
+    final next=activeSettings;
+    _lastAppliedSettings=next.clone();
+    final wasScroll=prev.transition=='scroll';
+    final nowScroll=next.transition=='scroll';
+    if(turning&&!_preparingTurn&&!dragging){
+      _commitTurnImmediately(scheduleSave:false,prefetch:false);
+    }
+    if(forceOrientation||prev.orientationLock!=next.orientationLock){
+      unawaited(applyOrientation());
+    }
+    if(!viewport.isEmpty){
+      spread=doublePage(viewport);
+    }
+    if(next.alwaysShowChrome){
+      chromeTimer?.cancel();
+      chrome=true;
+    }else if(prev.alwaysShowChrome&&!panel){
+      chrome=false;
+      chromeTimer?.cancel();
+    }
+    if(!nowScroll){
+      lastPagedTransition=next.transition;
+    }
+    if(!nowScroll&&isText){
+      paginate();
+    }
+    if(nowScroll!=wasScroll&&!loading&&manifest!=null){
+      if(nowScroll){
+        if(isSingleText){
+          _resetScrollController();
+          _scrollSession++;
+          _restoreSingleTextScroll();
+        }else{
+          _scrollAnchorIndex=index;
+          _scrollSession++;
+          _resetScrollController();
+        }
+      }else if(isText){
+        paginate();
+      }
+    }
+    if(!loading&&!turning&&manifest!=null){
+      unawaited(
+        prepare().then((_){
+          if(mounted){
+            setState((){});
+            _prefetchAdjacent();
+          }
+        }).catchError((Object e){
+          if(mounted)setState(()=>error='$e');
+        }),
+      );
+    }
+    if(mounted)setState((){});
+  }
+  @override void initState(){super.initState();_lastAppliedSettings=activeSettings.clone();_lastObservedPosture=a.activePosture;chrome=alwaysShowChrome;_scrollController=ScrollController();if(activeSettings.transition!='scroll')lastPagedTransition=activeSettings.transition;animation=AnimationController(vsync:this,duration:const Duration(milliseconds:250));a.addListener(_onControllerChanged);WidgetsBinding.instance.addObserver(this);applyOrientation();SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);load();}
   @override void didChangeDependencies(){super.didChangeDependencies();final mq=MediaQuery.maybeOf(context);if(mq!=null){_dpr=mq.devicePixelRatio.clamp(1.0,3.0);if(mq.size.width>0&&mq.size.height>0)_mediaSize=mq.size;}}
   Future<void> applyOrientation()=>applyAppOrientation(activeSettings.orientationLock,size:viewport.isEmpty?_mediaSize:viewport);
   @override void didChangeAppLifecycleState(AppLifecycleState state){if(state==AppLifecycleState.resumed){unawaited(applyOrientation());return;}if(turning&&!_preparingTurn&&!dragging)_commitTurnImmediately(scheduleSave:false,prefetch:false);unawaited(save());}
-  @override void dispose(){if(_saveTimer?.isActive??false){_saveTimer?.cancel();if(turning&&!_preparingTurn)turning=false;unawaited(save());}epoch++;_turnSeq++;chromeTimer?.cancel();_saveTimer?.cancel();_scrollController?.dispose();animation.dispose();WidgetsBinding.instance.removeObserver(this);_pendingImages.clear();for(final image in images.values){image.dispose();}images.clear();pdf?.dispose();unawaited(applyAppOrientation(a.settings.orientationLock,size:viewport.isEmpty?_mediaSize:viewport));SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);super.dispose();}
+  @override void dispose(){a.removeListener(_onControllerChanged);if(_saveTimer?.isActive??false){_saveTimer?.cancel();if(turning&&!_preparingTurn)turning=false;unawaited(save());}epoch++;_turnSeq++;chromeTimer?.cancel();_saveTimer?.cancel();_scrollController?.dispose();animation.dispose();WidgetsBinding.instance.removeObserver(this);_pendingImages.clear();for(final image in images.values){image.dispose();}images.clear();pdf?.dispose();unawaited(applyAppOrientation(a.settings.orientationLock,size:viewport.isEmpty?_mediaSize:viewport));SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);super.dispose();}
   bool get firstSingle=>activeSettings.coverSingle;
   bool isSoloPage(int i)=>isSoloIndex(i,firstSingle:firstSingle,soloPages:soloPages);
   Widget _centeredLayer(Widget child,Size size)=>RepaintBoundary(child:Center(child:SizedBox.fromSize(size:size,child:child)));
-  Widget _halfLayer(Widget child,Size size,bool rightHalf)=>RepaintBoundary(
+  Widget _halfLayer(Widget child,Size size,double halfWidth,bool rightHalf)=>RepaintBoundary(
     child:SizedBox(
-      width:size.width/2,
+      width:halfWidth,
       height:size.height,
       child:ClipRect(
         child:OverflowBox(
@@ -82,19 +157,31 @@ class _ReaderScreenState extends State<ReaderScreen> with SingleTickerProviderSt
       ),
     ),
   );
-  void _clearTransitionLayers(){outgoing=null;incoming=null;_outLayer=null;_inLayer=null;_outPageContent=null;_outLeftHalf=null;_outRightHalf=null;_inLeftHalf=null;_inRightHalf=null;_isSpreadCurl=false;outgoingSize=Size.zero;incomingSize=Size.zero;outgoingCount=1;incomingCount=1;}
+  void _clearTransitionLayers(){outgoing=null;incoming=null;_outLayer=null;_inLayer=null;_outPageContent=null;_outLeftHalf=null;_outRightHalf=null;_inLeftHalf=null;_inRightHalf=null;_isSpreadCurl=false;outgoingSize=Size.zero;incomingSize=Size.zero;outgoingCount=1;incomingCount=1;outgoingVisualCount=1;incomingVisualCount=1;outgoingLeftWidth=0;incomingLeftWidth=0;_outLeftW=0;_outRightW=0;_inLeftW=0;_inRightW=0;outgoingWide=false;incomingWide=false;}
   void _prepareTransitionLayers(){
     if(outgoing==null||incoming==null)return;
     _outLayer=_centeredLayer(outgoing!,outgoingSize);
     _inLayer=_centeredLayer(incoming!,incomingSize);
     _outPageContent=RepaintBoundary(child:SizedBox.fromSize(size:outgoingSize,child:outgoing!));
-    _isSpreadCurl=spread&&outgoingCount==2&&incomingCount==2&&outgoingSize.width>2&&(outgoingSize.width-incomingSize.width).abs()<2.0&&(outgoingSize.height-incomingSize.height).abs()<2.0;
+    final outSpansSpine=outgoingVisualCount==2||(spread&&outgoingWide);
+    final inSpansSpine=incomingVisualCount==2||(spread&&incomingWide);
+    _isSpreadCurl=outgoingSize.width>2&&
+        outgoingSize.height>2&&
+        incomingSize.width>2&&
+        incomingSize.height>2&&
+        (outgoingVisualCount==2||(spread&&outSpansSpine&&inSpansSpine));
     if(_isSpreadCurl){
-      _outLeftHalf=_halfLayer(outgoing!,outgoingSize,false);
-      _outRightHalf=_halfLayer(outgoing!,outgoingSize,true);
-      _inLeftHalf=_halfLayer(incoming!,incomingSize,false);
-      _inRightHalf=_halfLayer(incoming!,incomingSize,true);
+      final outLW=(outgoingLeftWidth>0?outgoingLeftWidth:outgoingSize.width/2).clamp(1.0,outgoingSize.width-1.0);
+      final outRW=(outgoingSize.width-outLW).clamp(1.0,outgoingSize.width-1.0);
+      final inLW=(incomingLeftWidth>0?incomingLeftWidth:incomingSize.width/2).clamp(1.0,incomingSize.width-1.0);
+      final inRW=(incomingSize.width-inLW).clamp(1.0,incomingSize.width-1.0);
+      _outLeftW=outLW;_outRightW=outRW;_inLeftW=inLW;_inRightW=inRW;
+      _outLeftHalf=_halfLayer(outgoing!,outgoingSize,outLW,false);
+      _outRightHalf=_halfLayer(outgoing!,outgoingSize,outRW,true);
+      _inLeftHalf=_halfLayer(incoming!,incomingSize,inLW,false);
+      _inRightHalf=_halfLayer(incoming!,incomingSize,inRW,true);
     }else{
+      _outLeftW=0;_outRightW=0;_inLeftW=0;_inRightW=0;
       _outLeftHalf=null;_outRightHalf=null;_inLeftHalf=null;_inRightHalf=null;
     }
   }
@@ -337,7 +424,7 @@ class _ReaderScreenState extends State<ReaderScreen> with SingleTickerProviderSt
     final chapters=a.books.where((b)=>b.available&&b.folder.join('\u0000')==book.folder.join('\u0000')).toList()..sort((a,b)=>compareKoreanNatural(a.title,b.title));
     final target=chapters.indexWhere((b)=>b.id==book.id)+direction;
     if(target<0||target>=chapters.length){ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(direction>0?'이 작품의 마지막 화입니다':'이 작품의 첫 화입니다')));return;}
-    await save();book=chapters[target];await applyOrientation();spread=doublePage(viewport);await load(fromStart:true);
+    await save();book=chapters[target];_lastAppliedSettings=activeSettings.clone();await applyOrientation();spread=doublePage(viewport);await load(fromStart:true);
   }
   void _commitTurnImmediately({bool scheduleSave=true,bool prefetch=true}){
     if(!turning||_preparingTurn)return;
@@ -360,7 +447,7 @@ class _ReaderScreenState extends State<ReaderScreen> with SingleTickerProviderSt
     final token=epoch;
     final seq=++_turnSeq;
     turning=true;_preparingTurn=true;delta=direction;dragging=interactive;
-    outgoing=frame();outgoingSize=contentSize;outgoingCount=count;
+    outgoing=frame();outgoingSize=contentSize;outgoingCount=count;outgoingVisualCount=_frameVisualCount;outgoingLeftWidth=_frameLeftWidth;outgoingWide=_frameIsWide;
     try{
       var target=index;var targetText=textPage;
       if(isText&&textPage+direction>=0&&textPage+direction<textTotal){targetText+=direction;}
@@ -382,7 +469,7 @@ class _ReaderScreenState extends State<ReaderScreen> with SingleTickerProviderSt
       index=target;
       if(index!=oldIndex){offset=direction < 0 ? 0.999 : 0;await prepare();}else{textPage=targetText;offset=anchors[math.min(anchors.length-1,textPage*(spread?2:1))]/math.max(1,text!.length);}
       if(!mounted||token!=epoch||seq!=_turnSeq)return false;
-      incoming=frame();incomingSize=contentSize;incomingCount=count;
+      incoming=frame();incomingSize=contentSize;incomingCount=count;incomingVisualCount=_frameVisualCount;incomingLeftWidth=_frameLeftWidth;incomingWide=_frameIsWide;
       _prepareTransitionLayers();
       _preparingTurn=false;
       animation.value=0;
@@ -467,45 +554,12 @@ class _ReaderScreenState extends State<ReaderScreen> with SingleTickerProviderSt
                     ],
                   ),
                   const SizedBox(height: 14),
-                  StatefulBuilder(
-                    builder: (context, refresh) => ReadingSettings(
+                  ListenableBuilder(
+                    listenable: a,
+                    builder: (context, _) => ReadingSettings(
                       controller: a,
                       book: book,
-                      onChanged: () {
-                        final wasScroll = isScroll;
-                        applyOrientation();
-                        spread = doublePage(viewport);
-                        if (alwaysShowChrome) {
-                          chromeTimer?.cancel();
-                          chrome = true;
-                        }
-                        if (activeSettings.transition != 'scroll') {
-                          lastPagedTransition = activeSettings.transition;
-                        }
-                        if (!isScroll && isText) {
-                          paginate();
-                        }
-                        if (isScroll && !wasScroll && !loading && manifest != null) {
-                          if (isSingleText) {
-                            _resetScrollController();
-                            _scrollSession++;
-                            _restoreSingleTextScroll();
-                          } else {
-                            _scrollAnchorIndex = index;
-                            _scrollSession++;
-                            _resetScrollController();
-                          }
-                        }
-                        if (!loading && !turning) {
-                          unawaited(
-                            prepare().then((_) {
-                              if (mounted) setState(() {});
-                            }),
-                          );
-                        }
-                        refresh(() {});
-                        setState(() {});
-                      },
+                      onChanged: _onControllerChanged,
                     ),
                   ),
                   if (a.mode == LibraryMode.server &&
@@ -837,12 +891,48 @@ class _ReaderScreenState extends State<ReaderScreen> with SingleTickerProviderSt
     );
   }
   Widget frame(){
-    if(isText){final n=spread?2:1;contentSize=Size(math.max(40,viewport.width-48),math.max(40,viewport.height-48));return SizedBox.fromSize(size:contentSize,child:Row(crossAxisAlignment:CrossAxisAlignment.start,textDirection:activeSettings.direction=='rtl'?TextDirection.rtl:TextDirection.ltr,children:List.generate(n,(j){final i=textPage*n+j;return Expanded(child:Padding(padding:EdgeInsets.only(left:j>0?32:0),child:Text(i<columns.length?columns[i]:'',style:textStyle)));})));}
+    if(isText){
+      final n=spread?2:1;
+      contentSize=Size(math.max(40,viewport.width-48),math.max(40,viewport.height-48));
+      _frameVisualCount=n;
+      _frameLeftWidth=contentSize.width/2;
+      _frameIsWide=false;
+      return SizedBox.fromSize(size:contentSize,child:Row(crossAxisAlignment:CrossAxisAlignment.start,textDirection:activeSettings.direction=='rtl'?TextDirection.rtl:TextDirection.ltr,children:List.generate(n,(j){final i=textPage*n+j;return Expanded(child:Padding(padding:EdgeInsets.only(left:j>0?32:0),child:Text(i<columns.length?columns[i]:'',style:textStyle)));})));
+    }
     final visible=List.generate(count,(j)=>images[index+j]).whereType<ui.Image>().toList();
-    if(visible.isEmpty)return const SizedBox();
+    if(visible.isEmpty){
+      _frameVisualCount=1;_frameLeftWidth=0;_frameIsWide=false;
+      return const SizedBox();
+    }
     final ratios=visible.map((i)=>i.width/i.height).toList();final sum=ratios.fold(0.0,(a,b)=>a+b);final h=math.min(viewport.height,viewport.width/sum);
     contentSize=Size(h*sum,h);
+    _frameVisualCount=visible.length;
+    _frameIsWide=visible.length==1&&isWideDimensions(visible[0].width,visible[0].height);
+    if(visible.length==2){
+      final rtl=activeSettings.direction=='rtl';
+      _frameLeftWidth=h*(rtl?ratios[1]:ratios[0]);
+    }else{
+      _frameLeftWidth=contentSize.width/2;
+    }
     return SizedBox.fromSize(size:contentSize,child:Row(textDirection:activeSettings.direction=='rtl'?TextDirection.rtl:TextDirection.ltr,children:List.generate(visible.length,(j)=>RawImage(image:visible[j],width:h*ratios[j],height:h,fit:BoxFit.fill))));
+  }
+  Widget _clipHalfTransition(Widget child,Rect childRect,Rect boundRect,double revealT){
+    final full=Rect.fromLTWH(0,0,childRect.width,childRect.height);
+    final shifted=boundRect.shift(-childRect.topLeft);
+    final bounded=Rect.fromLTRB(
+      shifted.left.clamp(0.0,childRect.width),
+      shifted.top.clamp(0.0,childRect.height),
+      shifted.right.clamp(0.0,childRect.width),
+      shifted.bottom.clamp(0.0,childRect.height),
+    );
+    if((bounded.left-full.left).abs()<0.5&&
+        (bounded.top-full.top).abs()<0.5&&
+        (bounded.right-full.right).abs()<0.5&&
+        (bounded.bottom-full.bottom).abs()<0.5){
+      return child;
+    }
+    final clipRect=Rect.lerp(bounded,full,revealT.clamp(0.0,1.0))??full;
+    return ClipRect(clipper:_RectClipper(clipRect),child:child);
   }
   Widget _spineShadow({required double alpha,required bool fadeToRight})=>IgnorePointer(
     child:DecoratedBox(
@@ -856,6 +946,9 @@ class _ReaderScreenState extends State<ReaderScreen> with SingleTickerProviderSt
     ),
   );
   Widget animatedFrame(){
+    if(turning&&outgoing!=null&&incoming==null&&!outgoingSize.isEmpty){
+      return SizedBox.fromSize(size:outgoingSize,child:outgoing!);
+    }
     if(outgoing==null||incoming==null||_outLayer==null||_inLayer==null)return frame();
     return AnimatedBuilder(animation:animation,builder:(context,_){
       final p=animation.value.clamp(0.0,1.0);
@@ -876,59 +969,88 @@ class _ReaderScreenState extends State<ReaderScreen> with SingleTickerProviderSt
       }
       final right=sign<0;
       if(_isSpreadCurl&&_outLeftHalf!=null&&_outRightHalf!=null&&_inLeftHalf!=null&&_inRightHalf!=null){
-        final w=outgoingSize.width;
-        final halfW=w/2;
-        final perspective=math.min(0.0011,0.38/math.max(240.0,halfW));
+        final outLeft=(transitionSize.width-outgoingSize.width)/2;
+        final outTop=(transitionSize.height-outgoingSize.height)/2;
+        final outSeam=outLeft+_outLeftW;
+        final inLeft=(transitionSize.width-incomingSize.width)/2;
+        final inTop=(transitionSize.height-incomingSize.height)/2;
+        final inSeam=inLeft+_inLeftW;
+        final outLeftRect=Rect.fromLTWH(outLeft,outTop,_outLeftW,outgoingSize.height);
+        final outRightRect=Rect.fromLTWH(outSeam,outTop,_outRightW,outgoingSize.height);
+        final inLeftRect=Rect.fromLTWH(inLeft,inTop,_inLeftW,incomingSize.height);
+        final inRightRect=Rect.fromLTWH(inSeam,inTop,_inRightW,incomingSize.height);
         final firstHalf=p<=0.5;
         final t=firstHalf?(p*2.0).clamp(0.0,1.0):((p-0.5)*2.0).clamp(0.0,1.0);
         final angle=(firstHalf?t:(1.0-t))*(math.pi*0.498);
         final shadeAlpha=0.20*math.sin(angle);
-        final shadowAlpha=0.24*(1.0-t);
-        final leafLeft=firstHalf?(right?0.0:halfW):(right?halfW:0.0);
+        final shadowAlpha=0.24*math.sin(angle);
+        final leafRect=firstHalf?(right?outLeftRect:outRightRect):(right?inRightRect:inLeftRect);
         final leafAlign=firstHalf?(right?Alignment.centerRight:Alignment.centerLeft):(right?Alignment.centerLeft:Alignment.centerRight);
         final leafRotate=(firstHalf?sign:-sign)*angle;
         final leafChild=firstHalf?(right?_outLeftHalf!:_outRightHalf!):(right?_inRightHalf!:_inLeftHalf!);
+        final perspective=math.min(0.0011,0.38/math.max(240.0,leafRect.width));
         final shadowOnRight=firstHalf?!right:right;
+        final shadowSeamX=firstHalf?outSeam:inSeam;
+        final shadowTop=firstHalf?outTop:inTop;
+        final shadowHeight=firstHalf?outgoingSize.height:incomingSize.height;
+        final shadowMaxW=shadowOnRight?(firstHalf?_outRightW:_inRightW):(firstHalf?_outLeftW:_inLeftW);
+        final shadowWidth=math.min(26.0,shadowMaxW);
+        final leftBgRect=right?inLeftRect:outLeftRect;
+        final leftBgChild=right
+            ?(firstHalf?_clipHalfTransition(_inLeftHalf!,inLeftRect,outLeftRect,t):_inLeftHalf!)
+            :(firstHalf?_outLeftHalf!:_clipHalfTransition(_outLeftHalf!,outLeftRect,inLeftRect,1.0-t));
+        final rightBgRect=right?outRightRect:inRightRect;
+        final rightBgChild=right
+            ?(firstHalf?_outRightHalf!:_clipHalfTransition(_outRightHalf!,outRightRect,inRightRect,1.0-t))
+            :(firstHalf?_clipHalfTransition(_inRightHalf!,inRightRect,outRightRect,t):_inRightHalf!);
         return SizedBox.fromSize(
           size:transitionSize,
-          child:Center(
-            child:SizedBox.fromSize(
-              size:outgoingSize,
-              child:Stack(
-                clipBehavior:Clip.none,
-                children:[
-                  Positioned(left:0,top:0,child:right?_inLeftHalf!:_outLeftHalf!),
-                  Positioned(left:halfW,top:0,child:right?_outRightHalf!:_inRightHalf!),
-                  if(shadowAlpha>0.004)
-                    Positioned(
-                      left:shadowOnRight?halfW:math.max(0.0,halfW-26),
-                      top:0,
-                      width:math.min(26.0,halfW),
-                      height:outgoingSize.height,
-                      child:_spineShadow(alpha:shadowAlpha,fadeToRight:shadowOnRight),
-                    ),
-                  if(angle<math.pi*0.497)
-                    Positioned(
-                      left:leafLeft,
-                      top:0,
-                      width:halfW,
-                      height:outgoingSize.height,
-                      child:Transform(
-                        alignment:leafAlign,
-                        transform:Matrix4.identity()..setEntry(3,2,perspective)..rotateY(leafRotate),
-                        child:Stack(
-                          fit:StackFit.passthrough,
-                          children:[
-                            leafChild,
-                            if(shadeAlpha>0.004)
-                              Positioned.fill(child:ColoredBox(color:Colors.black.withValues(alpha:shadeAlpha))),
-                          ],
-                        ),
-                      ),
-                    ),
-                ],
+          child:Stack(
+            clipBehavior:Clip.none,
+            children:[
+              Positioned(
+                left:leftBgRect.left,
+                top:leftBgRect.top,
+                width:leftBgRect.width,
+                height:leftBgRect.height,
+                child:leftBgChild,
               ),
-            ),
+              Positioned(
+                left:rightBgRect.left,
+                top:rightBgRect.top,
+                width:rightBgRect.width,
+                height:rightBgRect.height,
+                child:rightBgChild,
+              ),
+              if(shadowAlpha>0.004&&shadowWidth>0.5)
+                Positioned(
+                  left:shadowOnRight?shadowSeamX:math.max(0.0,shadowSeamX-shadowWidth),
+                  top:shadowTop,
+                  width:shadowWidth,
+                  height:shadowHeight,
+                  child:_spineShadow(alpha:shadowAlpha,fadeToRight:shadowOnRight),
+                ),
+              if(angle<math.pi*0.497)
+                Positioned(
+                  left:leafRect.left,
+                  top:leafRect.top,
+                  width:leafRect.width,
+                  height:leafRect.height,
+                  child:Transform(
+                    key:const ValueKey('spread-curl-leaf'),
+                    alignment:leafAlign,
+                    transform:Matrix4.identity()..setEntry(3,2,perspective)..rotateY(leafRotate),
+                    child:Stack(
+                      fit:StackFit.passthrough,
+                      children:[
+                        leafChild,
+                        if(shadeAlpha>0.004)
+                          Positioned.fill(child:ColoredBox(color:Colors.black.withValues(alpha:shadeAlpha))),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
           ),
         );
       }
@@ -957,6 +1079,7 @@ class _ReaderScreenState extends State<ReaderScreen> with SingleTickerProviderSt
                 child:SizedBox.fromSize(
                   size:outgoingSize,
                   child:Transform(
+                    key:const ValueKey('single-curl-leaf'),
                     alignment:alignment,
                     transform:Matrix4.identity()..setEntry(3,2,perspective)..rotateY(sign*angle),
                     child:Stack(
@@ -1312,4 +1435,13 @@ class _ReaderScreenState extends State<ReaderScreen> with SingleTickerProviderSt
                 ),
         ),
       );
+}
+
+class _RectClipper extends CustomClipper<Rect> {
+  final Rect rect;
+  const _RectClipper(this.rect);
+  @override
+  Rect getClip(Size size) => rect;
+  @override
+  bool shouldReclip(_RectClipper oldClipper) => oldClipper.rect != rect;
 }

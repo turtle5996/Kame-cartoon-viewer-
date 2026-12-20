@@ -1002,8 +1002,9 @@ function beginPageTransition(delta, interactive = false) {
   outgoing.style.zIndex = "6";
   canvas.parentElement.append(outgoing);
   const sign = (delta > 0 ? -1 : 1) * (activeSettings().direction === "rtl" ? -1 : 1);
-  const spread = isDouble() && (canvas.querySelectorAll(":scope > .imagepage").length === 2 ||
-    !!canvas.querySelector(":scope > .textviewport"));
+  const spread =
+    canvas.querySelectorAll(":scope > .imagepage").length === 2 ||
+    (isDouble() && !!canvas.querySelector(":scope > .textviewport"));
   const mode = activeSettings().transition;
   const duration = mode === "slide" ? 260 : 340;
   const options = {

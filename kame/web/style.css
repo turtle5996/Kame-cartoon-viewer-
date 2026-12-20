@@ -1990,3 +1990,9 @@ body[data-theme="dark"] .empty .ocean {
 .page-transition-leaf {
   backface-visibility: visible;
 }
+
+.page-transition-leaf > .page-transition-layer {
+  transform-style: flat;
+  backface-visibility: visible;
+  will-change: auto;
+}

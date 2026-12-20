@@ -235,3 +235,24 @@ CBZ/ZIP·이미지 폴더·PDF·TXT 및 TXT 내부 쪽 이동에 공통 적용�
 
 - **서버 `scan_sync`([src/main.rs](../src/main.rs))**: 접근 가능한 라이브러리 루트(`root.is_dir()`)를 모두 스캔한 뒤, 해당 루트 하위에 있던 책 중 이번 `records`에 없고 스캔 중 읽기 오류(`failed_paths`)도 발생하지 않은 항목은 `progress`와 `books`에서 삭제한다. 같은 SHA-256 해시의 이동·이름 변경은 `records`에 포함되므로 기존 진행도를 유지한 채 경로만 갱신하며, 연결되지 않은 오프라인 루트(`!root.is_dir()`)와 `DELETE /smb/{id}`로 해제한 SMB 연결의 책·진행도는 삭제하지 않는다.
 - **앱 `LocalLibraryRepository.scan()`([local_library_repository.dart](../../kame_app/lib/data/repository/local_library_repository.dart))**: 접근 가능한 모든 로컬 소스(`Directory(source.path).exists()`)를 스캔한 뒤 `allFoundIds`에 없는 책을 `progress`·`covers`·`books`에서 삭제한다. 접근 불가능한 오프라인 소스·파일 읽기 오류(`failedPaths`)·`removeSource()`로 해제한 소스의 책과 진행도는 보존한다.
+
+## 폴더블 접힘·펼침 별도 설정 프로필 (2026-11-24)
+
+- **Android 네이티브 감지([FoldablePostureMonitor.kt](../../kame_app/android/app/src/main/kotlin/dev/kame/kame_app/FoldablePostureMonitor.kt), [MainActivity.kt](../../kame_app/android/app/src/main/kotlin/dev/kame/kame_app/MainActivity.kt))**:
+  - Jetpack WindowManager(`androidx.window:window:1.3.0`)의 `WindowInfoTracker.getOrCreate(activity).windowLayoutInfo(activity)`와 `WindowMetricsCalculator.computeCurrentWindowMetrics(activity)`를 이벤트 기반으로 결합 수집한다(매 프레임 폴링 없음).
+  - `lifecycleOwner.lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { ... } }` 내부에서만 수집하고 `onCancel`/`onDestroy`에서 `detach()`로 코루틴·`EventSink`를 해제해 백그라운드 CPU 소모 및 액티비티 컨텍스트 누수(`WindowLeaked`/`NPE`)를 차단한다.
+  - `MethodChannel('dev.kame/foldable')`(`getPostureState`) 및 `EventChannel('dev.kame/foldable_events')`로 Dart에 전달하며, `onConfigurationChanged`·`onMultiWindowModeChanged`에서도 즉시 재계산한다.
+  - **하이브리드 판별 규칙**: 현재 앱 창의 실제 가로 폭(`windowWidthDp`)이 Compact(`< 600dp`)이면 물리적 `FoldingFeature`가 존재하더라도 항상 `folded` 프로필로 강등(`narrowMultiWindowOverride = true`)해 분할 화면/팝업 창에서 2단·두쪽 레이아웃 깨짐을 방지한다. `widthDp >= 600dp`이면 `FoldingFeature`(`FLAT`/`HALF_OPENED`) 존재 또는 `heightDp >= 500dp`일 때 `unfolded`로 판정한다(일반 바형 폰의 가로 모드 `~800x360dp`는 `folded` 유지).
+  - 빠른 반복 개폐 깜빡임 방지를 위해 Android(`180ms`)와 Dart(`160ms`)에서 구조적 동시성/타이머 디바운스와 동일 상태 복귀 시 즉시 취소를 적용한다.
+- **메모리 캐싱·비동기 저장·라이브 적용([foldable_posture.dart](../../kame_app/lib/data/platform/foldable_posture.dart), [app_controller.dart](../../kame_app/lib/core/app_controller.dart), [settings_screen.dart](../../kame_app/lib/ui/screens/settings_screen.dart), [reader_screen.dart](../../kame_app/lib/ui/screens/reader_screen.dart))**:
+  - `AppController`가 앱 시작 시 SQLite `kv('foldable_profiles_v1')`에서 `{enabled, folded, unfolded}`를 최초 1회 로드해 메모리에 캐싱한다. 접힘↔펼침 전환 시에는 메모리 프로필만 즉시 교체하며 디스크 I/O는 0회다.
+  - 설정 변경 시에만 단일 비행(single-flight) 병합 방식으로 SQLite에 비동기 저장하고, 현재 활성 자세의 변경은 기존 `repository.saveSettings(settings)` 계약에도 동기화한다.
+  - `SettingsScreen`의 `폴더블 화면별 설정`에서 현재 자세/분할 화면 보호 배지, `접힘 / 펼침 설정 따로 저장` 토글, 접힘/펼침 탭별 독립 편집 및 반대 상태 복사를 제공한다.
+  - `ReaderScreen`은 `AppController` 리스너로 열람 중 접힘/펼침/분할 화면 전환 시 페이지 구성(`spread`)·`transition`(페이지↔스크롤)·`alwaysShowChrome`·회전 잠금·글자 크기 등을 실시간 반영하며, 열린 `읽기 설정` 바텀시트도 `ListenableBuilder`로 안전하게 동기화한다.
+- **화면 회전 옵션 및 폴더블 개폐 방향 동기화([MainActivity.kt](../../kame_app/android/app/src/main/kotlin/dev/kame/kame_app/MainActivity.kt), [settings_screen.dart](../../kame_app/lib/ui/screens/settings_screen.dart))**:
+  - `ReadingSettings`의 `화면 회전`(`orientationLock`)에서 `자동 회전`(`auto`), `세로 고정`(`portrait`), `가로 고정`(`landscape`), `현재 방향 고정`(`locked`) 4가지 옵션을 제공해 접힘/펼침 프로필별로 독립 지정할 수 있다.
+  - Android `MainActivity.kt`는 `가로 고정`을 `SCREEN_ORIENTATION_SENSOR_LANDSCAPE`(좌/우 가로 양방향 허용, 세로·180° 차단)로, `세로 고정`을 `SCREEN_ORIENTATION_PORTRAIT`로 적용한다.
+  - `isLandscapeNatural()`은 레터박싱된 액티비티 `resources.configuration.orientation` 대신 물리 디스플레이 크기(`windowManager.maximumWindowMetrics.bounds` / `getRealSize`)와 `display.rotation`으로 자연 방향을 계산해, 펼침 가로 상태에서 접힘 커버 화면으로 전환 시 `0°` 정방향이 가로(`270°`)로 오인되어 가로 고정되는 버그를 차단한다.
+  - `onConfigurationChanged`에서 `smallestScreenWidthDp >= 550 → < 550` 접힘 전환 및 `AppController._commitPostureState` 자세 전환 시 `auto` 모드 방향을 즉시 재동기화(`resyncAutoOrientationForDisplay`)한다.
+
+

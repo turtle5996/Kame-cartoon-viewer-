@@ -59,5 +59,19 @@ Copyright (c) 2000-2024 The Legion of the Bouncy Castle Inc. (https://www.bouncy
       '''Apache License 2.0 / BSD-3-Clause
 Copyright 2014 The PDFium Authors.''',
     );
+    yield const LicenseEntryWithLineBreaks(
+      ['androidx.window:window', 'androidx.lifecycle:lifecycle-runtime-ktx'],
+      '''Apache License, Version 2.0
+https://www.apache.org/licenses/LICENSE-2.0
+
+Used on Android for Jetpack WindowManager foldable posture detection and lifecycle-safe Flow collection.''',
+    );
+    yield const LicenseEntryWithLineBreaks(
+      ['org.jetbrains.kotlinx:kotlinx-coroutines-android'],
+      '''Apache License, Version 2.0
+https://www.apache.org/licenses/LICENSE-2.0
+
+Used on Android for structured concurrency and debounced foldable layout collection.''',
+    );
   });
 }

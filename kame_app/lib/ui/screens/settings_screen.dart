@@ -6,6 +6,7 @@ import 'package:file_picker/file_picker.dart';
 import '../../core/app_controller.dart';
 import '../../core/licenses.dart';
 import '../../core/models.dart';
+import '../../data/platform/foldable_posture.dart';
 import '../../data/platform/orientation_lock.dart';
 import '../../data/repository/server_library_repository.dart';
 import '../theme/kame_theme.dart';
@@ -90,19 +91,28 @@ class _SegPills extends StatelessWidget {
 class ReadingSettings extends StatelessWidget {
   final AppController controller;
   final Book? book;
+  final FoldPosture? editPosture;
   final VoidCallback? onChanged;
   const ReadingSettings({
     super.key,
     required this.controller,
     this.book,
+    this.editPosture,
     this.onChanged,
   });
 
   @override
   Widget build(BuildContext context) {
     final c = KameColors.of(context);
-    final global = controller.settings;
+    final targetPosture = editPosture ?? controller.activePosture;
+    final global = editPosture != null
+        ? controller.settingsForPosture(editPosture!)
+        : controller.settings;
     final current = global.effectiveFor(book);
+    void persistNow() => reportAction(
+          context,
+          () => controller.saveSettings(targetPosture: targetPosture),
+        );
     void update(String key, dynamic value, {bool persist = true}) {
       if (book != null && key != 'theme') {
         global.setBookSetting(book!, key, value);
@@ -129,7 +139,9 @@ class ReadingSettings extends StatelessWidget {
         }
       }
       controller.changed();
-      if (book == null && key == 'orientationLock') {
+      if (book == null &&
+          key == 'orientationLock' &&
+          targetPosture == controller.activePosture) {
         unawaited(
           applyAppOrientation(
             global.orientationLock,
@@ -138,7 +150,7 @@ class ReadingSettings extends StatelessWidget {
         );
       }
       onChanged?.call();
-      if (persist) reportAction(context, controller.saveSettings);
+      if (persist) persistNow();
     }
 
     Widget select(
@@ -184,7 +196,9 @@ class ReadingSettings extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  '테마만 전역 유지',
+                  controller.foldableProfilesEnabled
+                      ? '테마만 전역 유지 · 현재 ${controller.postureState.statusLabel()} 프로필'
+                      : '테마만 전역 유지',
                   style: TextStyle(fontSize: 12, color: c.muted),
                 ),
                 const SizedBox(height: 6),
@@ -201,7 +215,7 @@ class ReadingSettings extends StatelessWidget {
                           global.clearBookOverride(book!);
                           controller.changed();
                           onChanged?.call();
-                          reportAction(context, controller.saveSettings);
+                          persistNow();
                         }
                       : null,
                   child: const Text('전역 기본값으로 되돌리기'),
@@ -232,60 +246,12 @@ class ReadingSettings extends StatelessWidget {
           'curl': '책장 넘김 (책처럼 접힘)',
           'scroll': '세로 스크롤',
         }),
-        Padding(
-          padding: const EdgeInsets.only(bottom: 16),
-          child: Material(
-            color: c.bg,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(13),
-              side: BorderSide(color: c.line),
-            ),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(13),
-              onTap: () => update(
-                'orientationLock',
-                current.autoRotate ? 'locked' : 'auto',
-              ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 10,
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            '자동 회전',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            current.autoRotate
-                                ? '켜짐 · 가로·세로 자동 전환 (180° 제외)'
-                                : '꺼짐 · 현재 화면 방향으로 고정',
-                            style: TextStyle(fontSize: 12, color: c.muted),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Switch(
-                      key: const ValueKey('auto-rotate-switch'),
-                      value: current.autoRotate,
-                      onChanged: (on) =>
-                          update('orientationLock', on ? 'auto' : 'locked'),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
+        select('화면 회전', 'orientationLock', current.orientationLock, {
+          'auto': '자동 회전',
+          'portrait': '세로 고정',
+          'landscape': '가로 고정',
+          'locked': '현재 방향 고정',
+        }),
         select('네비바 표시', 'alwaysShowChrome', current.alwaysShowChrome.toString(), {
           'false': '터치 시 표시',
           'true': '상시 표시',
@@ -328,8 +294,7 @@ class ReadingSettings extends StatelessWidget {
                 max: 32,
                 divisions: 18,
                 onChanged: (v) => update('font', v, persist: false),
-                onChangeEnd: (_) =>
-                    reportAction(context, controller.saveSettings),
+                onChangeEnd: (_) => persistNow(),
               ),
             ],
           ),
@@ -362,6 +327,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   List<String> shares = [];
   String? share;
   bool manualShare = false;
+  FoldPosture? _manualEditPosture;
+  late FoldPosture _lastObservedPosture;
 
   TextEditingController field(String key) => fields.putIfAbsent(
         key,
@@ -371,11 +338,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void initState() {
     super.initState();
+    _lastObservedPosture = a.activePosture;
+    a.addListener(_onControllerChanged);
     load();
+  }
+
+  void _onControllerChanged() {
+    if (!mounted) return;
+    if (a.activePosture != _lastObservedPosture) {
+      _lastObservedPosture = a.activePosture;
+      _manualEditPosture = null;
+    }
+    setState(() {});
   }
 
   @override
   void dispose() {
+    a.removeListener(_onControllerChanged);
     for (final c in fields.values) {
       c.dispose();
     }
@@ -477,6 +456,193 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
       );
 
+  Widget _buildFoldableProfileSection(
+    KameColors c,
+    FoldPosture editingPosture,
+  ) {
+    final posture = a.postureState;
+    final enabled = a.foldableProfilesEnabled;
+    final statusBg = posture.narrowMultiWindowOverride
+        ? c.warnBg
+        : posture.effectivePosture == FoldPosture.unfolded
+            ? c.okBg
+            : c.soft;
+    final statusFg = posture.narrowMultiWindowOverride
+        ? c.warnText
+        : posture.effectivePosture == FoldPosture.unfolded
+            ? c.okText
+            : c.blue;
+
+    Widget postureTab(FoldPosture target) {
+      final selected = editingPosture == target;
+      final isLive = a.activePosture == target;
+      return Expanded(
+        child: Material(
+          color: selected ? c.surface : Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(9),
+            side: BorderSide(
+              color: selected
+                  ? c.blue.withValues(alpha: 0.35)
+                  : Colors.transparent,
+            ),
+          ),
+          child: InkWell(
+            key: ValueKey('foldable-tab-${target.key}'),
+            borderRadius: BorderRadius.circular(9),
+            onTap: () => setState(() => _manualEditPosture = target),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+              child: Text(
+                '${target.label} 상태 설정${isLive ? ' · 현재' : ''}',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  color: selected ? c.blue : c.muted,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 18),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: c.surface2,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: c.line),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              const Text(
+                '폴더블 화면별 설정',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+              ),
+              _pill(
+                '현재: ${posture.statusLabel()}',
+                statusBg,
+                statusFg,
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '접힘(좁은 화면·분할 화면 포함)과 펼침(넓은 화면)의 읽기 설정을 각각 저장해 전환 시 지연 없이 바로 적용합니다.',
+            style: TextStyle(fontSize: 12.5, color: c.muted, height: 1.45),
+          ),
+          const SizedBox(height: 10),
+          Material(
+            color: c.bg,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: c.line),
+            ),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: () => reportAction(
+                context,
+                () => a.setFoldableProfilesEnabled(!enabled),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            '접힘 / 펼침 설정 따로 저장',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            enabled
+                                ? '켜짐 · 힌지·창 너비에 맞춰 프로필 자동 전환'
+                                : '꺼짐 · 모든 화면에서 동일한 단일 설정 사용',
+                            style: TextStyle(fontSize: 12, color: c.muted),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Switch(
+                      key: const ValueKey('foldable-profiles-switch'),
+                      value: enabled,
+                      onChanged: (on) => reportAction(
+                        context,
+                        () => a.setFoldableProfilesEnabled(on),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          if (enabled) ...[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(4),
+              decoration: BoxDecoration(
+                color: c.bg,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: c.line),
+              ),
+              child: Row(
+                children: [
+                  postureTab(FoldPosture.folded),
+                  const SizedBox(width: 6),
+                  postureTab(FoldPosture.unfolded),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                key: const ValueKey('foldable-copy-button'),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  minimumSize: const Size(0, 34),
+                ),
+                onPressed: () => reportAction(
+                  context,
+                  () => a.copyPostureSettings(
+                    from: editingPosture,
+                    to: editingPosture.opposite,
+                  ),
+                ),
+                child: Text(
+                  '${editingPosture.opposite.label} 상태에 이 설정 복사',
+                  style: const TextStyle(fontSize: 12.5),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = KameColors.of(context);
@@ -516,7 +682,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
         card('읽기 기본 설정', [
-          ReadingSettings(controller: a, onChanged: () => setState(() {})),
+          _buildFoldableProfileSection(
+            c,
+            a.foldableProfilesEnabled
+                ? (_manualEditPosture ?? a.activePosture)
+                : FoldPosture.folded,
+          ),
+          ReadingSettings(
+            controller: a,
+            editPosture: a.foldableProfilesEnabled
+                ? (_manualEditPosture ?? a.activePosture)
+                : FoldPosture.folded,
+            onChanged: () => setState(() {}),
+          ),
         ]),
         if (a.mode == LibraryMode.local) ...[
           card('로컬 서재 · 연결한 폰 폴더', [
